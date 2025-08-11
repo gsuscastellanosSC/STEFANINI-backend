@@ -1,0 +1,310 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: RIMAC Backend - API Gateway + Lambda Node20 (arm64) + DynamoDB (On-Demand) + Cache TTL - sin dependencias externas
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rimac-sf
+  StageName:
+    Type: String
+    Default: prod
+  # Si luego quieres publicar el código desde S3, pon UseInlineCode=false y rellena estos:
+  UseInlineCode:
+    Type: String
+    AllowedValues: ["true","false"]
+    Default: "true"
+  CodeS3Bucket:
+    Type: String
+    Default: ""   # dejar vacío cuando UseInlineCode=true
+  CodeS3Key:
+    Type: String
+    Default: ""   # dejar vacío cuando UseInlineCode=true
+  MemorySize:
+    Type: Number
+    Default: 256
+  TimeoutSeconds:
+    Type: Number
+    Default: 10
+  CacheTTLMinutes:
+    Type: Number
+    Default: 30
+  LogRetentionDays:
+    Type: Number
+    Default: 7
+  AllowedOrigins:
+    Type: String
+    Default: "*"
+  LambdaArchitecture:
+    Type: String
+    AllowedValues: ["arm64","x86_64"]
+    Default: "arm64"
+
+Conditions:
+  Inline: !Equals [!Ref UseInlineCode, "true"]
+
+Resources:
+
+  # ---------------- DynamoDB (On-Demand) ----------------
+  CacheTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${StageName}-cache
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags: [{ Key: project, Value: !Ref ProjectName }]
+
+  DataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${StageName}-data
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      Tags: [{ Key: project, Value: !Ref ProjectName }]
+
+  # ---------------- Logs ----------------
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-${StageName}-backend
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------- IAM Role Lambda ----------------
+  BackendRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${StageName}-backend-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [lambda.amazonaws.com] }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !GetAtt CacheTable.Arn
+                  - !GetAtt DataTable.Arn
+
+  # ---------------- Lambda (Node 20) ----------------
+  BackendFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${StageName}-backend
+      Description: Handler bootstrap fusionados/almacenar/historial (inline por defecto)
+      Role: !GetAtt BackendRole.Arn
+      Runtime: nodejs20.x
+      Architectures: [!Ref LambdaArchitecture]
+      Handler: index.main
+      MemorySize: !Ref MemorySize
+      Timeout: !Ref TimeoutSeconds
+      Environment:
+        Variables:
+          DATA_TABLE_NAME: !Ref DataTable
+          CACHE_TABLE_NAME: !Ref CacheTable
+          CACHE_TTL_MINUTES: !Ref CacheTTLMinutes
+          ALLOWED_ORIGINS: !Ref AllowedOrigins
+          STAGE_NAME: !Ref StageName
+      Code: !If
+        - Inline
+        - ZipFile: |
+            'use strict';
+            const response = (status, payload) => ({
+              statusCode: status,
+              headers: {
+                "Content-Type": "application/json",
+                "Access-Control-Allow-Origin": process.env.ALLOWED_ORIGINS || "*",
+                "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+                "Access-Control-Allow-Headers": "*",
+              },
+              body: JSON.stringify(payload),
+            });
+
+            exports.main = async (event) => {
+              // Bootstrap: responde 200 y deja listas las rutas para probar la infraestructura
+              const path = event?.resource || event?.path || "";
+              const method = (event?.httpMethod || "GET").toUpperCase();
+              if (method === "OPTIONS") return response(200, { ok: true });
+
+              if (path.endsWith("/fusionados") && method === "GET") {
+                return response(200, { source: "bootstrap", message: "Infra OK: /fusionados" });
+              }
+              if (path.endsWith("/almacenar") && method === "POST") {
+                return response(201, { source: "bootstrap", message: "Infra OK: /almacenar" });
+              }
+              if (path.endsWith("/historial") && method === "GET") {
+                return response(200, { source: "bootstrap", items: [], cursor: null });
+              }
+              return response(200, { ok: true, message: "Bootstrap listo" });
+            };
+        - S3Bucket: !Ref CodeS3Bucket
+          S3Key: !Ref CodeS3Key
+      Tags: [{ Key: project, Value: !Ref ProjectName }]
+
+  # ---------------- API Gateway (REST) ----------------
+  RimacApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${ProjectName}-${StageName}
+      EndpointConfiguration: { Types: [REGIONAL] }
+      MinimumCompressionSize: 1000
+
+  RootResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RimacApi
+      ParentId: !GetAtt RimacApi.RootResourceId
+      PathPart: api
+
+  FusionadosResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RimacApi
+      ParentId: !Ref RootResource
+      PathPart: fusionados
+
+  AlmacenarResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RimacApi
+      ParentId: !Ref RootResource
+      PathPart: almacenar
+
+  HistorialResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RimacApi
+      ParentId: !Ref RootResource
+      PathPart: historial
+
+  FusionadosGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RimacApi
+      ResourceId: !Ref FusionadosResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BackendFunction.Arn}/invocations
+
+  AlmacenarPost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RimacApi
+      ResourceId: !Ref AlmacenarResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BackendFunction.Arn}/invocations
+
+  HistorialGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RimacApi
+      ResourceId: !Ref HistorialResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${BackendFunction.Arn}/invocations
+
+  # CORS por defecto para errores 4xx/5xx (las respuestas 2xx vienen con CORS desde Lambda)
+  GatewayResponseDefault4XX:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RimacApi
+      ResponseType: DEFAULT_4XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigins}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+      StatusCode: '400'
+
+  GatewayResponseDefault5XX:
+    Type: AWS::ApiGateway::GatewayResponse
+    Properties:
+      RestApiId: !Ref RimacApi
+      ResponseType: DEFAULT_5XX
+      ResponseParameters:
+        gatewayresponse.header.Access-Control-Allow-Origin: !Sub "'${AllowedOrigins}'"
+        gatewayresponse.header.Access-Control-Allow-Headers: "'*'"
+        gatewayresponse.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+      StatusCode: '500'
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - FusionadosGet
+      - AlmacenarPost
+      - HistorialGet
+    Properties:
+      RestApiId: !Ref RimacApi
+      Description: Initial deployment
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      StageName: !Ref StageName
+      RestApiId: !Ref RimacApi
+      DeploymentId: !Ref ApiDeployment
+      TracingEnabled: false
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          MetricsEnabled: false
+          LoggingLevel: 'OFF'
+          DataTraceEnabled: false
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackendFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RimacApi}/*/*/*
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL
+    Value: !Sub https://${RimacApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/api
+  DataTableName:
+    Value: !Ref DataTable
+  CacheTableName:
+    Value: !Ref CacheTable

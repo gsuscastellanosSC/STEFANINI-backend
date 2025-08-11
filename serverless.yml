@@ -1,0 +1,83 @@
+service: rimac-sf
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  architecture: arm64
+  region: us-east-2
+  memorySize: 256
+  timeout: 10
+  logRetentionInDays: 7
+  httpApi:
+    cors: true
+  environment:
+    DATA_TABLE_NAME: ${self:custom.tables.data}
+    CACHE_TABLE_NAME: ${self:custom.tables.cache}
+    CACHE_TTL_MINUTES: 30
+    ALLOWED_ORIGINS: "*"
+    STAGE_NAME: ${sls:stage}
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:Query
+            - dynamodb:DeleteItem
+          Resource:
+            - { "Fn::GetAtt": [ DataTable, "Arn" ] }
+            - { "Fn::GetAtt": [ CacheTable, "Arn" ] }
+
+functions:
+  backend:
+    handler: dist/handler.main
+    events:
+      - httpApi: { method: GET,  path: /api/fusionados }
+      - httpApi: { method: POST, path: /api/almacenar }
+      - httpApi: { method: GET,  path: /api/historial }
+
+package:
+  patterns:
+    - 'dist/**'
+    - 'package.json'
+    - '!node_modules/**'
+    - '!test/**'
+    - '!src/**'
+    - '!**/*.ts'
+    - '!**/*.map'
+
+plugins:
+  - serverless-offline
+
+custom:
+  tables:
+    data: ${self:service}-${sls:stage}-data
+    cache: ${self:service}-${sls:stage}-cache
+
+resources:
+  Resources:
+    CacheTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.tables.cache}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions: [ { AttributeName: pk, AttributeType: S } ]
+        KeySchema: [ { AttributeName: pk, KeyType: HASH } ]
+        TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+        SSESpecification: { SSEEnabled: true }
+
+    DataTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.tables.data}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - { AttributeName: pk, AttributeType: S }
+          - { AttributeName: sk, AttributeType: S }
+        KeySchema:
+          - { AttributeName: pk, KeyType: HASH }
+          - { AttributeName: sk, KeyType: RANGE }
+        SSESpecification: { SSEEnabled: true }

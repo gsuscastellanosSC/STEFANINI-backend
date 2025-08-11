@@ -1,0 +1,21 @@
+{
+  "name": "stefanini-rimac-backend",
+  "version": "1.0.0",
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc",
+    "test": "jest",
+    "deploy:dev": "serverless deploy --stage dev --region us-east-2"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.620.0",
+    "@aws-sdk/lib-dynamodb": "^3.620.0",
+    "@types/jest": "^29.5.12",
+    "@types/node": "^24.2.1",
+    "jest": "^29.7.0",
+    "serverless": "^3.39.0",
+    "serverless-offline": "^13.3.2",
+    "ts-jest": "^29.1.1",
+    "typescript": "^5.9.2"
+  }
+}
